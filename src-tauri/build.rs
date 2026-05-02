@@ -75,9 +75,17 @@ fn build_libghostty() {
         // Help the linker find NDK libraries for the correct target architecture.
         // zig_target already holds the NDK arch directory name (e.g. "arm-linux-androideabi").
         let api = android_api.unwrap_or("30");
+        let host = env::var("HOST").unwrap_or_default();
+        let host_tag = if host.contains("apple") || host.contains("darwin") {
+            "darwin-x86_64"
+        } else if host.contains("windows") {
+            "windows-x86_64"
+        } else {
+            "linux-x86_64"
+        };
         let sysroot_rel = format!(
-            "toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/{}/{}",
-            zig_target, api
+            "toolchains/llvm/prebuilt/{}/sysroot/usr/lib/{}/{}",
+            host_tag, zig_target, api
         );
         if let Ok(ndk_home) = env::var("ANDROID_NDK_HOME").or_else(|_| env::var("NDK_HOME")) {
             let sysroot_libs = PathBuf::from(ndk_home).join(&sysroot_rel);
