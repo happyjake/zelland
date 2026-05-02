@@ -24,6 +24,24 @@ pub enum SshChannelMsg {
 }
 
 /// Establish an authenticated SSH session, handling both connection and auth.
+/// Resolve the per-app known_hosts path. On Android the data dir is
+/// `/data/data/<package>/files`; we fall back to `$HOME/.local/share/zelland`
+/// on desktop (and to `/tmp/zelland` if neither is available).
+fn known_hosts_path() -> std::path::PathBuf {
+    #[cfg(target_os = "android")]
+    {
+        std::path::PathBuf::from("/data/data/com.njr.zelland/files/known_hosts")
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            return std::path::PathBuf::from(home)
+                .join(".local/share/zelland/known_hosts");
+        }
+        std::path::PathBuf::from("/tmp/zelland/known_hosts")
+    }
+}
+
 async fn open_session(
     config: &SshConfig,
     key_manager: Arc<dyn KeyManager>,
@@ -36,7 +54,10 @@ async fn open_session(
             ..Default::default()
         }),
         addr,
-        Client {},
+        Client {
+            host: config.host.clone(),
+            known_hosts_path: known_hosts_path(),
+        },
     )
     .await
     .map_err(|e| format!("Connection failed: {}", e))?;
@@ -73,16 +94,71 @@ pub enum SessionMsg {
     ProcessMouse { x: f32, y: f32, action: String },
 }
 
-pub struct Client {}
+pub struct Client {
+    /// Hostname this client is connecting to. Used for known_hosts lookup.
+    pub host: String,
+    /// Filesystem path to the known_hosts file (TOFU-managed).
+    pub known_hosts_path: std::path::PathBuf,
+}
 
 impl client::Handler for Client {
     type Error = russh::Error;
 
     fn check_server_key(
         &mut self,
-        _server_public_key: &russh::keys::PublicKey,
+        server_public_key: &russh::keys::PublicKey,
     ) -> impl Future<Output = Result<bool, Self::Error>> + Send {
-        async { Ok(true) }
+        let key_str = server_public_key
+            .to_openssh()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let host = self.host.clone();
+        let path = self.known_hosts_path.clone();
+        async move {
+            // SECURITY-FIX C1 (issue #1): replaces the prior "always accept"
+            // check_server_key with TOFU-style host-key pinning. If the host is
+            // not yet known, the key is recorded and accepted. If the host is
+            // known, the key MUST match exactly — mismatch is rejected.
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let contents = std::fs::read_to_string(&path).unwrap_or_default();
+            for line in contents.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                if let Some((stored_host, stored_key)) = line.split_once(' ') {
+                    if stored_host == host {
+                        if stored_key.trim() == key_str {
+                            return Ok(true);
+                        } else {
+                            error!(
+                                "SSH host key MISMATCH for {} — refusing connection. \
+                                 Stored={} offered={}",
+                                host, stored_key, key_str
+                            );
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+            // Host not previously seen — TOFU append and accept
+            info!(
+                "First-use TOFU: pinning host key for {} -> {}",
+                host, key_str
+            );
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+            {
+                let _ = writeln!(f, "{} {}", host, key_str);
+            }
+            Ok(true)
+        }
     }
 }
 
